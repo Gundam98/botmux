@@ -7,7 +7,7 @@
  * Run:  pnpm vitest run test/message-parser.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, steerDirectiveMentionNames, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
+import { parseApiMessage, extractCardContent, extractResources, parseEventMessage, stripLeadingMentions, stripBotMentions, createImgNumberer, cardContentHasUpgradeFallback, isPureCardUpgradeFallback, mergeCardText, mentionOpenId, messageMentionsBot, extractPostAtParticipants, extractAudioMeta, AUDIO_PLACEHOLDER, CARD_EMBEDDED_PLACEHOLDER, isPlaceholderOnlyText, extractAuthoredMessageText, rawPlaceholderText, resolveMentions, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, extractShareChatId, formatShareChatPlaceholder } from '../src/im/lark/message-parser.js';
 import { buildMarkdownCard, buildReplyCardFooter, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { stampBotmuxCallbackMarkers, hasBotmuxCallbackMarker, BOTMUX_CALLBACK_MARKER_KEY } from '../src/im/lark/callback-button-marker.js';
@@ -1686,64 +1686,6 @@ describe('Post message parsing', () => {
 
     expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
     expect(parsePostEvent(post)).toBe(expected);
-  });
-
-  it('steerDirectiveMentionNames merges structured mentions and post inline-at names, deduped', () => {
-    const postMessage = {
-      content: JSON.stringify({
-        zh_cn: { content: [[
-          { tag: 'at', user_id: 'ou_a', user_name: 'Claude Code' },
-          { tag: 'at', user_id: 'ou_b', user_name: 'Code Review Bot' },
-        ]] },
-      }),
-    };
-    expect(steerDirectiveMentionNames({ mentions: [{ name: 'Claude Code' }, { name: 'Owner' }] }, postMessage))
-      .toEqual(['Claude Code', 'Owner', 'Code Review Bot']);
-    // A plain text message has no post at nodes; the structured list is absent too.
-    expect(steerDirectiveMentionNames(undefined, { content: JSON.stringify({ text: '@_user_1 hi' }) })).toEqual([]);
-    // Blank names and missing messages are filtered instead of producing empty tokens.
-    expect(steerDirectiveMentionNames({ mentions: [{ name: '   ' }] }, null)).toEqual([]);
-  });
-
-  it('steerDirectiveMentionNames uses the renderer-selected view and resolves at tags', () => {
-    // <at name="…"> explicit name attribute in decoded text.
-    const nameAttrText = { content: JSON.stringify({ text: '<at name="Claude Code"></at> @steer fix it' }) };
-    expect(steerDirectiveMentionNames({ msgType: 'text', mentions: [] }, nameAttrText)).toContain('Claude Code');
-    // Mixed locales: only the renderer-selected zh_cn view is scanned; the
-    // unselected ja_jp at node must not lend its name (no cross-locale borrow).
-    const mixed = {
-      content: JSON.stringify({
-        zh_cn: { title: '', content: [[{ tag: 'text', text: '@Claude Code @steer discuss the syntax' }]] },
-        ja_jp: { title: '', content: [[{ tag: 'at', user_id: 'ou_x', user_name: 'Claude Code' }, { tag: 'text', text: ' unrelated translation' }]] },
-      }),
-    };
-    expect(steerDirectiveMentionNames({ msgType: 'post', mentions: [] }, mixed)).toEqual([]);
-    // A ja_jp-only post is the selected view and still contributes its at name.
-    const jaOnly = { content: JSON.stringify({ ja_jp: { title: '', content: [[{ tag: 'at', user_name: 'Claude Code' }, { tag: 'text', text: ' x' }]] } }) };
-    expect(steerDirectiveMentionNames({ msgType: 'post', mentions: [] }, jaOnly)).toContain('Claude Code');
-  });
-
-  it('steerDirectiveMentionNames covers every post locale and interactive card at nodes', () => {
-    const atNode = { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' };
-    const steerNode = { tag: 'text', text: ' @steer fix it' };
-    // Non zh_cn/en_us post wrappers use the same renderer view.
-    const jaPost = { content: JSON.stringify({ ja_jp: { title: '', content: [[atNode, steerNode]] } }) };
-    expect(steerDirectiveMentionNames(undefined, jaPost)).toContain('Claude Code');
-    const koPost = { content: JSON.stringify({ ko_kr: { content: [[atNode, steerNode]] } }) };
-    expect(steerDirectiveMentionNames(undefined, koPost)).toContain('Claude Code');
-    // Interactive card Format A (simplified elements as paragraph arrays).
-    const simplifiedCard = { content: JSON.stringify({ title: '', elements: [[atNode, steerNode]] }) };
-    expect(steerDirectiveMentionNames(undefined, simplifiedCard)).toContain('Claude Code');
-    // v2 card nests elements under body.
-    const v2Card = { content: JSON.stringify({ schema: '2.0', body: { elements: [[atNode, steerNode]] } }) };
-    expect(steerDirectiveMentionNames(undefined, v2Card)).toContain('Claude Code');
-    // Structured at nodes nested inside v2 component trees are still walked.
-    const nestedCard = {
-      content: JSON.stringify({ schema: '2.0', body: { elements: [
-        { tag: 'column_set', columns: [{ elements: [{ tag: 'markdown', content: 'x' }, atNode] }] },
-      ] } }),
-    };
-    expect(steerDirectiveMentionNames(undefined, nestedCard)).toContain('Claude Code');
   });
 
   it.each([

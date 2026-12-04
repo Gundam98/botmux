@@ -2179,28 +2179,60 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(steered.content).toContain('Use the new API instead');
     expect(steered.content).not.toContain('@steer');
 
-    // The directive may follow the recipient mention on the same line.
-    const inline = await send('om_bot_inline_steer', '@TargetBot @steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' });
-    expect(inline).toBeDefined();
-    expect(inline).not.toHaveProperty('queueAfterActiveTurn');
-    expect(inline.content).toContain('Stop and rebase first');
-    expect(inline.content).not.toContain('@steer');
-
-    // A rendered display name may contain spaces; its exact mention name is stripped.
-    const spaced = await send('om_bot_spaced_steer', '@_user_1 @steer use the new API', { openId: 'ou_peer_bot', type: 'app' },
+    // The directive may follow a line of recipient @mentions (spaced names included).
+    const afterRecipient = await send('om_bot_recipient_steer', '@_user_1\n@steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' },
       [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
-    expect(spaced).toBeDefined();
-    expect(spaced).not.toHaveProperty('queueAfterActiveTurn');
-    expect(spaced.content).toContain('use the new API');
-    expect(spaced.content).not.toContain('@steer');
+    expect(afterRecipient).toBeDefined();
+    expect(afterRecipient).not.toHaveProperty('queueAfterActiveTurn');
+    expect(afterRecipient.content).toContain('Stop and rebase first');
+    expect(afterRecipient.content).not.toContain('@steer');
+
+    // A word after a mention on the same line is no directive: it stays queued.
+    const sameLine = await send('om_bot_same_line', '@TargetBot @steer Stop and rebase first', { openId: 'ou_peer_bot', type: 'app' });
+    expect(sameLine).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });
 
-  it('leaves a human message with the same text untouched', async () => {
+  it('consumes a first-line @steer from a botmux send card whose mentions sit in the footer', async () => {
+    // `botmux send --mention` keeps non-inlined mentions on the footer
+    // 「发送给：」 line, so the body's first semantic line is the directive.
+    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
+    const reply = async (id: string, payload: unknown) => {
+      await modules.daemon.__testOnly_handleThreadReply({
+        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
+        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'interactive',
+          content: JSON.stringify(payload), create_time: String(Date.now()) },
+      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
+        anchor: chatId, replyRootId: id, larkAppId: appId });
+      return vi.mocked(ds.worker!.send).mock.calls
+        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
+    };
+    const footer = [{ tag: 'text', text: '发送给：' }, { tag: 'at', user_id: 'ou_target', user_name: 'Claude Code' }];
+    const steered = await reply('om_card_first_line_steer', { title: '', elements: [
+      [{ tag: 'text', text: '@steer' }],
+      [{ tag: 'text', text: 'Use the new API instead' }],
+      [{ tag: 'hr' }],
+      footer,
+    ] });
+    expect(steered).toBeDefined();
+    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
+    expect(steered).not.toHaveProperty('foreignBotInput');
+    expect(steered.content).toContain('Use the new API instead');
+    expect(steered.content).not.toContain('@steer');
+
+    const plain = await reply('om_card_plain', { title: '', elements: [
+      [{ tag: 'text', text: 'Here is the review result' }],
+      [{ tag: 'hr' }],
+      footer,
+    ] });
+    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
+  });
+
+  it('leaves a human message with a first-line @steer untouched', async () => {
     const { send } = await busyOrdinarySession('claude-code');
-    const human = await send('om_human_spaced', '@_user_1 @steer use the new API', { openId: 'ou_owner', type: 'user' },
-      [{ key: '@_user_1', name: 'Claude Code', id: { open_id: 'ou_target' } }]);
+    const human = await send('om_human_steer_text', '@steer\nuse the new API', { openId: 'ou_owner', type: 'user' });
     expect(human).not.toHaveProperty('queueAfterActiveTurn');
-    expect(human.content).toContain('@steer use the new API');
+    expect(human.content).toContain('@steer');
+    expect(human.content).toContain('use the new API');
   });
 
   it('keeps a bot message in a serial group on the group rule only', async () => {
@@ -2232,81 +2264,6 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(policy({ ...ds, adoptedFrom: { source: 'tmux', tmuxTarget: '0:1.0' } } as typeof ds, bot)).toBe(false);
   });
 
-  it('recognizes same-line @steer after a spaced post-at name when message.mentions is absent', async () => {
-    // Post rich-text often carries @s only as inline `at` nodes while
-    // `message.mentions` is empty; the daemon must merge post-at display names
-    // into the steer parser, otherwise a spaced recipient name hides @steer and
-    // an explicit steer is wrongly queued (review blocker on 096b55f).
-    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
-    const postEvent = (id: string, nodes: unknown[]) => ({
-      sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
-      message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'post',
-        content: JSON.stringify({ zh_cn: { title: '', content: [nodes] } }), create_time: String(Date.now()) },
-    });
-    const ctxFor = (id: string) => ({ chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
-      anchor: chatId, replyRootId: id, larkAppId: appId });
-    const captured = (id: string) => vi.mocked(ds.worker!.send).mock.calls
-      .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
-
-    // Positive control: the same post shape without @steer is still held as a bot input.
-    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_plain', [
-      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
-      { tag: 'text', text: ' here is the review result' },
-    ]), ctxFor('om_post_plain'));
-    const plain = captured('om_post_plain');
-    expect(plain).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
-    expect(plain.content).toContain('here is the review result');
-
-    // The spaced display name is rendered from the inline at node; same-line @steer is consumed.
-    await modules.daemon.__testOnly_handleThreadReply(postEvent('om_post_steer', [
-      { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' },
-      { tag: 'text', text: ' @steer fix the rebase first' },
-    ]), ctxFor('om_post_steer'));
-    const steered = captured('om_post_steer');
-    expect(steered).toBeDefined();
-    expect(steered).not.toHaveProperty('queueAfterActiveTurn');
-    expect(steered).not.toHaveProperty('foreignBotInput');
-    expect(steered.content).toContain('fix the rebase first');
-    expect(steered.content).not.toContain('@steer');
-    expect(steered.content).toContain('@Claude Code');
-  });
-
-  it('recognizes same-line @steer in non-zh post locales and interactive cards', async () => {
-    const { ds, appId, chatId } = await busyOrdinarySession('claude-code');
-    const rawReply = async (id: string, messageType: string, payload: unknown) => {
-      await modules.daemon.__testOnly_handleThreadReply({
-        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
-        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: messageType,
-          content: JSON.stringify(payload), create_time: String(Date.now()) },
-      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
-        anchor: chatId, replyRootId: id, larkAppId: appId });
-      return vi.mocked(ds.worker!.send).mock.calls
-        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
-    };
-    const atNode = { tag: 'at', user_id: 'ou_target_bot', user_name: 'Claude Code' };
-    const steerNode = { tag: 'text', text: ' @steer fix the locale and card shapes' };
-
-    const ja = await rawReply('om_ja_steer', 'post', { ja_jp: { title: '', content: [[atNode, steerNode]] } });
-    expect(ja).toBeDefined();
-    expect(ja).not.toHaveProperty('queueAfterActiveTurn');
-    expect(ja).not.toHaveProperty('foreignBotInput');
-    expect(ja.content).toContain('fix the locale and card shapes');
-    expect(ja.content).not.toContain('@steer');
-
-    const cardA = await rawReply('om_card_a_steer', 'interactive', { title: '', elements: [[atNode, steerNode]] });
-    expect(cardA).toBeDefined();
-    expect(cardA).not.toHaveProperty('queueAfterActiveTurn');
-    expect(cardA.content).toContain('fix the locale and card shapes');
-    expect(cardA.content).not.toContain('@steer');
-
-    const cardV2 = await rawReply('om_card_v2_steer', 'interactive',
-      { schema: '2.0', body: { elements: [[atNode, steerNode]] } });
-    expect(cardV2).toBeDefined();
-    expect(cardV2).not.toHaveProperty('queueAfterActiveTurn');
-    expect(cardV2.content).toContain('fix the locale and card shapes');
-    expect(cardV2.content).not.toContain('@steer');
-  });
-
   it('carries the consumed @steer through the new-topic registration-race reroute', async () => {
     // New-topic first pass consumes @steer and strips parsed.content; when the
     // CAS loses to the canonical owner, the prepared reply re-enters the thread
@@ -2329,7 +2286,7 @@ describe('bot→bot input on a session with a running turn', () => {
     await daemon.__testOnly_handleNewTopic({
       sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
       message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
-        content: JSON.stringify({ text: '@TargetBot @steer fix it' }), create_time: String(Date.now()) },
+        content: JSON.stringify({ text: '@TargetBot\n@steer fix it' }), create_time: String(Date.now()) },
     }, { chatId, messageId: id, chatType: 'group', scope: 'chat', anchor: chatId,
       replyRootId: id, larkAppId: appId } as any);
 
@@ -2342,10 +2299,9 @@ describe('bot→bot input on a session with a running turn', () => {
     expect(routed.content).not.toContain('@steer');
   });
 
-  it('resolves same-line @steer from at name/registry mentions and honors cascade replay fact', async () => {
-    // R5 blockers: <at name=…> / id-only registry-resolved names must feed the
-    // steer parser from the same resolution as the renderer; and a cascade
-    // deferred replay snapshot must carry the first-pass steer fact.
+  it('honors the first-pass @steer fact carried by a cascade replay snapshot', async () => {
+    // The first pass consumed @steer and stripped parsed.content; the cascade
+    // deferred replay snapshot must carry that fact into the re-entry.
     const { daemon, registry, types } = modules;
     const appId = 'app_bot_queue_r5';
     const chatId = 'oc_bot_queue_r5';
@@ -2357,34 +2313,6 @@ describe('bot→bot input on a session with a running turn', () => {
       defaultWorkingDir: tempDir('bot-queue-r5'), regularGroupReplyMode: 'shared' });
     await daemon.__testOnly_handleBotAdded(chatId, 'ou_owner', appId);
     const ds = daemon.__testOnly_activeSessions.get(key)!;
-    // The local bot registry resolves the id-only <at> target to this display name.
-    const localBot = registry.getBot(appId);
-    localBot.botOpenId = 'ou_registry_target';
-    localBot.botName = 'Claude Code';
-
-    const sendText = async (id: string, text: string) => {
-      await daemon.__testOnly_handleThreadReply({
-        sender: { sender_id: { open_id: 'ou_peer_bot' }, sender_type: 'app' },
-        message: { message_id: id, chat_id: chatId, chat_type: 'group', message_type: 'text',
-          content: JSON.stringify({ text }), create_time: String(Date.now()) },
-      }, { chatId, messageId: id, chatType: 'group' as const, scope: 'chat' as const,
-        anchor: chatId, replyRootId: id, larkAppId: appId });
-      return vi.mocked(ds.worker!.send).mock.calls
-        .map(c => c[0] as any).find(m => m.type === 'message' && m.turnId === id);
-    };
-
-    const nameAttr = await sendText('om_r5_nameattr', '<at name="Claude Code"></at> @steer fix the name attr');
-    expect(nameAttr).toBeDefined();
-    expect(nameAttr).not.toHaveProperty('queueAfterActiveTurn');
-    expect(nameAttr.content).toContain('fix the name attr');
-    expect(nameAttr.content).not.toContain('@steer');
-
-    const registryId = await sendText('om_r5_regid', '<at id="ou_registry_target"></at> @steer use the registry name');
-    expect(registryId).toBeDefined();
-    expect(registryId).not.toHaveProperty('queueAfterActiveTurn');
-    expect(registryId.content).toContain('use the registry name');
-    expect(registryId.content).not.toContain('@steer');
-
     // Cascade deferred replay: the snapshot carries the first-pass steer fact.
     const replayId = 'om_r5_replay';
     vi.mocked(ds.worker!.send).mockClear();
